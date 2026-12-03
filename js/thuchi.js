@@ -119,29 +119,32 @@ function compareExpensesNewestFirst(a, b) {
     return String(b?.id || '').localeCompare(String(a?.id || ''));
 }
 
+// So sánh chi tiêu theo đúng thứ tự hiển thị (ưu tiên ngày mới nhất -> thứ tự kéo thả tùy chỉnh -> mới tạo nhất)
+function compareExpensesWithCustomOrder(a, b, orderMap = loadExpenseOrderMap()) {
+    const dateA = String(a?.date || '').split('T')[0];
+    const dateB = String(b?.date || '').split('T')[0];
+    const dateCompare = dateB.localeCompare(dateA);
+    if (dateCompare !== 0) return dateCompare;
+
+    const dateOrders = orderMap?.[dateA];
+    if (Array.isArray(dateOrders) && dateOrders.length > 0) {
+        const indexA = dateOrders.indexOf(String(a.id));
+        const indexB = dateOrders.indexOf(String(b.id));
+        if (indexA !== -1 && indexB !== -1) {
+            return indexA - indexB;
+        }
+        if (indexA === -1 && indexB !== -1) return -1;
+        if (indexB === -1 && indexA !== -1) return 1;
+    }
+
+    return compareExpensesNewestFirst(a, b);
+}
+
 // Sắp xếp chi tiêu: Ngày mới nhất lên đầu.
 // Trong cùng 1 ngày: ưu tiên giao dịch mới nhất lên trên; nếu có thứ tự kéo thả tùy chỉnh, các giao dịch mới thêm vẫn nằm trên cùng.
 function sortExpenses() {
     const orderMap = loadExpenseOrderMap();
-    state.expenses.sort((a, b) => {
-        const dateA = String(a?.date || '').split('T')[0];
-        const dateB = String(b?.date || '').split('T')[0];
-        const dateCompare = dateB.localeCompare(dateA);
-        if (dateCompare !== 0) return dateCompare;
-
-        const dateOrders = orderMap[dateA];
-        if (Array.isArray(dateOrders) && dateOrders.length > 0) {
-            const indexA = dateOrders.indexOf(String(a.id));
-            const indexB = dateOrders.indexOf(String(b.id));
-            if (indexA !== -1 && indexB !== -1) {
-                return indexA - indexB;
-            }
-            if (indexA === -1 && indexB !== -1) return -1;
-            if (indexB === -1 && indexA !== -1) return 1;
-        }
-
-        return compareExpensesNewestFirst(a, b);
-    });
+    state.expenses.sort((a, b) => compareExpensesWithCustomOrder(a, b, orderMap));
 }
 
 // Cấu hình Emoji & Màu sắc cho từng Phân loại (Florenté Lifestyle Palette)
@@ -1715,13 +1718,14 @@ window.getExpenseTierClass = getExpenseTierClass;
 function showDayExpensesDetail(dayStr) {
     calendarSelectedDay = dayStr;
 
-    // Lọc chi tiêu của ngày được chọn và sắp xếp mới nhất lên trên
+    // Lọc chi tiêu của ngày được chọn và giữ đúng thứ tự như trong Lịch sử (bao gồm thứ tự kéo thả tùy chỉnh)
+    const orderMap = loadExpenseOrderMap();
     const dayExpenses = state.expenses.filter(exp => {
         if (!exp || !exp.date) return false;
         let dStr = exp.date;
         if (typeof dStr === 'string' && dStr.includes('T')) dStr = dStr.split('T')[0];
         return dStr === dayStr;
-    }).sort(compareExpensesNewestFirst);
+    }).sort((a, b) => compareExpensesWithCustomOrder(a, b, orderMap));
 
     // Cập nhật tiêu đề ngày (Thứ..., ngày DD/MM/YYYY)
     const parts = dayStr.split('-');
@@ -2885,6 +2889,12 @@ function setupDayGroupReordering(groupContainer, dateStr) {
                 saveExpenseOrderMap(orderMap);
                 sortExpenses();
                 saveData();
+
+                // Nếu modal chi tiết ngày trên lịch đang mở đúng ngày vừa sắp xếp thì cập nhật lại ngay
+                const dayModal = document.getElementById('calendar-day-detail-modal');
+                if (calendarSelectedDay === dateStr && dayModal && dayModal.classList.contains('active')) {
+                    showDayExpensesDetail(calendarSelectedDay);
+                }
 
                 if (navigator.vibrate) {
                     try { navigator.vibrate([25, 45, 25]); } catch {}
