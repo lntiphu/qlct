@@ -73,26 +73,41 @@ const clientOwner = window.parent && window.parent !== window ? window.parent : 
 const EXPENSES_ORDER_KEY_PREFIX = 'money_expenses_order_v2_';
 
 function getExpenseOrderStorageKey() {
-    return state.currentUserId ? `${EXPENSES_ORDER_KEY_PREFIX}${state.currentUserId}` : 'money_expenses_order_v2';
+    const userId = state.currentUserId || expensePreviewUserId;
+    return userId ? `${EXPENSES_ORDER_KEY_PREFIX}${userId}` : 'money_expenses_order_v2';
 }
 
 function loadExpenseOrderMap() {
     try {
         const key = getExpenseOrderStorageKey();
-        const raw = localStorage.getItem(key);
-        return raw ? JSON.parse(raw) : {};
+        let raw = null;
+        try {
+            raw = localStorage.getItem(key);
+        } catch (e) {}
+        if (!raw) {
+            try {
+                raw = sessionStorage.getItem(key);
+            } catch (e) {}
+        }
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
     } catch (e) {
         return {};
     }
 }
 
 function saveExpenseOrderMap(orderMap) {
+    const key = getExpenseOrderStorageKey();
+    const serialized = JSON.stringify(orderMap || {});
     try {
-        const key = getExpenseOrderStorageKey();
-        localStorage.setItem(key, JSON.stringify(orderMap || {}));
+        localStorage.setItem(key, serialized);
     } catch (e) {
-        console.warn('Không thể lưu thứ tự chi tiêu:', e);
+        console.warn('Không thể lưu thứ tự chi tiêu vào localStorage:', e);
     }
+    try {
+        sessionStorage.setItem(key, serialized);
+    } catch (e) {}
 }
 
 function getExpenseTimestampMs(exp) {
@@ -2749,11 +2764,57 @@ function setupDayGroupReordering(groupContainer, dateStr) {
     if (items.length <= 1) return; // Nếu chỉ có 1 mục trong ngày thì không cần sắp xếp
 
     let activeDragItem = null;
+    let activePointerId = null;
     let pressTimer = null;
     let startX = 0;
     let startY = 0;
     let isDragging = false;
     let initialOrderIds = [];
+    let hasCommitted = false;
+
+    const persistCurrentDomOrder = () => {
+        if (hasCommitted || !isDragging || !activeDragItem) return;
+        hasCommitted = true;
+
+        // Chặn kích hoạt click mở modal chi tiết sau khi thả
+        window._preventExpenseDetailClick = true;
+        setTimeout(() => {
+            window._preventExpenseDetailClick = false;
+        }, 300);
+
+        // Đọc thứ tự ID mới sau khi người dùng sắp xếp
+        const newOrderIds = Array.from(groupContainer.querySelectorAll('.transaction-item'))
+            .map(el => el.dataset.id)
+            .filter(Boolean);
+
+        const isChanged = newOrderIds.length !== initialOrderIds.length ||
+            newOrderIds.some((id, idx) => id !== initialOrderIds[idx]);
+
+        if (isChanged) {
+            const orderMap = loadExpenseOrderMap();
+            // Nếu đang lọc tìm kiếm (chỉ hiện một phần mục trong ngày), vẫn bảo toàn thứ tự các mục ẩn
+            const existingIds = Array.isArray(orderMap[dateStr]) ? orderMap[dateStr].map(String) : [];
+            const visibleSet = new Set(newOrderIds);
+            const hiddenIds = existingIds.filter(id => !visibleSet.has(id));
+            orderMap[dateStr] = [...newOrderIds, ...hiddenIds];
+
+            saveExpenseOrderMap(orderMap);
+            sortExpenses();
+            saveData();
+            refreshCalendarDayDetailIfOpen();
+
+            if (navigator.vibrate) {
+                try { navigator.vibrate([25, 45, 25]); } catch {}
+            }
+            showHistoryToast('Đã sắp xếp lại thứ tự chi tiêu');
+        }
+    };
+
+    const onTouchMoveGuard = (e) => {
+        if (isDragging && e.cancelable) {
+            e.preventDefault();
+        }
+    };
 
     const cleanup = () => {
         if (pressTimer) {
@@ -2764,17 +2825,26 @@ function setupDayGroupReordering(groupContainer, dateStr) {
             activeDragItem.classList.remove('is-pressing', 'is-dragging');
         }
         groupContainer.classList.remove('day-reordering');
+        activeDragItem = null;
+        activePointerId = null;
+        isDragging = false;
         window.removeEventListener('pointermove', onPointerMove, { capture: true });
         window.removeEventListener('pointerup', onPointerUp, { capture: true });
         window.removeEventListener('pointercancel', onPointerCancel, { capture: true });
+        window.removeEventListener('touchmove', onTouchMoveGuard, { capture: true });
     };
 
     const startDragMode = (item) => {
         isDragging = true;
+        hasCommitted = false;
         activeDragItem = item;
         initialOrderIds = Array.from(groupContainer.querySelectorAll('.transaction-item'))
             .map(el => el.dataset.id)
             .filter(Boolean);
+
+        try {
+            window.getSelection?.()?.removeAllRanges?.();
+        } catch {}
 
         item.classList.remove('is-pressing');
         item.classList.add('is-dragging');
@@ -2799,11 +2869,14 @@ function setupDayGroupReordering(groupContainer, dateStr) {
         startX = e.clientX;
         startY = e.clientY;
         activeDragItem = item;
+        activePointerId = e.pointerId;
         isDragging = false;
+        hasCommitted = false;
 
         window.addEventListener('pointermove', onPointerMove, { capture: true, passive: false });
         window.addEventListener('pointerup', onPointerUp, { capture: true });
         window.addEventListener('pointercancel', onPointerCancel, { capture: true });
+        window.addEventListener('touchmove', onTouchMoveGuard, { capture: true, passive: false });
 
         if (isGripHandle) {
             // Nắm trực tiếp vào tay cầm: kéo được ngay
@@ -2821,6 +2894,7 @@ function setupDayGroupReordering(groupContainer, dateStr) {
 
     const onPointerMove = (e) => {
         if (!activeDragItem) return;
+        if (activePointerId !== null && e.pointerId !== activePointerId) return;
 
         const moveDistX = Math.abs(e.clientX - startX);
         const moveDistY = Math.abs(e.clientY - startY);
@@ -2863,53 +2937,31 @@ function setupDayGroupReordering(groupContainer, dateStr) {
     };
 
     const onPointerUp = (e) => {
+        if (activePointerId !== null && e.pointerId !== activePointerId) return;
         if (pressTimer) {
             clearTimeout(pressTimer);
             pressTimer = null;
         }
 
-        if (isDragging && activeDragItem) {
-            // Chặn kích hoạt click mở modal chi tiết sau khi thả
-            window._preventExpenseDetailClick = true;
-            setTimeout(() => {
-                window._preventExpenseDetailClick = false;
-            }, 300);
-
-            // Đọc thứ tự ID mới sau khi người dùng sắp xếp
-            const newOrderIds = Array.from(groupContainer.querySelectorAll('.transaction-item'))
-                .map(el => el.dataset.id)
-                .filter(Boolean);
-
-            const isChanged = newOrderIds.length !== initialOrderIds.length ||
-                newOrderIds.some((id, idx) => id !== initialOrderIds[idx]);
-
-            if (isChanged) {
-                const orderMap = loadExpenseOrderMap();
-                orderMap[dateStr] = newOrderIds;
-                saveExpenseOrderMap(orderMap);
-                sortExpenses();
-                saveData();
-
-                // Nếu modal chi tiết ngày trên lịch đang mở đúng ngày vừa sắp xếp thì cập nhật lại ngay
-                const dayModal = document.getElementById('calendar-day-detail-modal');
-                if (calendarSelectedDay === dateStr && dayModal && dayModal.classList.contains('active')) {
-                    showDayExpensesDetail(calendarSelectedDay);
-                }
-
-                if (navigator.vibrate) {
-                    try { navigator.vibrate([25, 45, 25]); } catch {}
-                }
-                showHistoryToast('Đã sắp xếp lại thứ tự chi tiêu');
-            }
-        }
-
+        persistCurrentDomOrder();
         cleanup();
     };
 
-    const onPointerCancel = () => {
+    const onPointerCancel = (e) => {
+        if (activePointerId !== null && e.pointerId !== activePointerId) return;
+        // Nếu trình duyệt bắn pointercancel sau khi DOM đã kéo sang vị trí mới (hay gặp trên mobile/Safari khi insertBefore),
+        // vẫn lưu lại thứ tự mới để không bị mất sau khi F5
+        persistCurrentDomOrder();
         cleanup();
     };
 
+    // Chặn native drag của trình duyệt & menu long-press khi đang kéo sắp xếp
+    groupContainer.addEventListener('dragstart', (e) => {
+        if (isDragging || activeDragItem) e.preventDefault();
+    });
+    groupContainer.addEventListener('contextmenu', (e) => {
+        if (isDragging || pressTimer) e.preventDefault();
+    });
     groupContainer.addEventListener('pointerdown', onPointerDown);
 }
 
